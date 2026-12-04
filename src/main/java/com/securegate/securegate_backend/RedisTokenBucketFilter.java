@@ -1,0 +1,122 @@
+package com.securegate.securegate_backend;
+
+import org.springframework.core.Ordered;
+import org.springframework.core.annotation.Order;
+import org.springframework.data.redis.core.ReactiveStringRedisTemplate;
+import org.springframework.data.redis.core.script.RedisScript;
+import org.springframework.http.HttpStatus;
+import org.springframework.stereotype.Component;
+import org.springframework.cloud.gateway.filter.GatewayFilterChain;
+import org.springframework.cloud.gateway.filter.GlobalFilter;
+import org.springframework.web.server.ServerWebExchange;
+import reactor.core.publisher.Mono;
+import org.springframework.beans.factory.annotation.Value;
+import java.util.List;
+
+@Component
+@Order(Ordered.HIGHEST_PRECEDENCE)
+public class RedisTokenBucketFilter implements GlobalFilter {
+
+    private final ReactiveStringRedisTemplate redisTemplate;
+
+    private final int capacity;
+    private final double refillRate;
+    private final int bucketTtl;
+
+    private static final String LUA_SCRIPT = """
+        local capacity = tonumber(ARGV[1])
+        local refill_rate = tonumber(ARGV[2])
+        local now = tonumber(ARGV[3])
+        local bucket_ttl = tonumber(ARGV[4])
+
+        local state = redis.call('HMGET', KEYS[1], 'tokens', 'timestamp')
+        local tokens = tonumber(state[1])
+        local last_time = tonumber(state[2])
+
+        if tokens == nil then
+            tokens = capacity
+            last_time = now
+        end
+
+        local elapsed = math.max(0, (now - last_time) / 1000)
+        tokens = math.min(capacity, tokens + (elapsed * refill_rate))
+
+        local allowed = 0
+
+        if tokens >= 1 then
+            tokens = tokens - 1
+            allowed = 1
+        end
+
+        redis.call('HSET', KEYS[1],
+            'tokens', tokens,
+            'timestamp', now)
+
+        redis.call('EXPIRE', KEYS[1], bucket_ttl)
+
+        return allowed
+        """;
+
+    private final RedisScript<Long> tokenBucketScript =
+            RedisScript.of(LUA_SCRIPT, Long.class);
+
+    public RedisTokenBucketFilter(
+            ReactiveStringRedisTemplate redisTemplate,
+            @Value("${securegate.rate-limit.capacity}")
+            int capacity,
+            @Value("${securegate.rate-limit.refill-rate}")
+            double refillRate,
+            @Value("${securegate.rate-limit.bucket-ttl}")
+            int bucketTtl) {
+
+        if (capacity < 1
+                || !Double.isFinite(refillRate)
+                || refillRate <= 0
+                || bucketTtl < Math.ceil(capacity / refillRate)) {
+            throw new IllegalArgumentException(
+                    "Invalid rate-limiting configuration");
+        }
+
+        this.redisTemplate = redisTemplate;
+        this.capacity = capacity;
+        this.refillRate = refillRate;
+        this.bucketTtl = bucketTtl;
+    }
+
+    @Override
+    public Mono<Void> filter(
+            ServerWebExchange exchange,
+            GatewayFilterChain chain) {
+
+        String clientIp = exchange.getRequest()
+                .getRemoteAddress() != null
+                ? exchange.getRequest()
+                .getRemoteAddress()
+                .getAddress()
+                .getHostAddress()
+                : "unknown";
+
+        String redisKey = "securegate:rate-limit:" + clientIp;
+
+        long currentTime = System.currentTimeMillis();
+
+        return redisTemplate.execute(
+                tokenBucketScript,
+                List.of(redisKey),
+                String.valueOf(capacity),
+                String.valueOf(refillRate),
+                String.valueOf(currentTime),
+                String.valueOf(bucketTtl)
+        ).next().flatMap(result -> {
+
+            if (result != null && result == 1L) {
+                return chain.filter(exchange);
+            }
+
+            exchange.getResponse()
+                    .setStatusCode(HttpStatus.TOO_MANY_REQUESTS);
+
+            return exchange.getResponse().setComplete();
+        });
+    }
+}
