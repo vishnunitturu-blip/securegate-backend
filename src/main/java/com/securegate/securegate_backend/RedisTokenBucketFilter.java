@@ -24,41 +24,48 @@ public class RedisTokenBucketFilter implements GlobalFilter {
     private final int bucketTtl;
 
     private static final String LUA_SCRIPT = """
-        local capacity = tonumber(ARGV[1])
-        local refill_rate = tonumber(ARGV[2])
-        local now = tonumber(ARGV[3])
-        local bucket_ttl = tonumber(ARGV[4])
+            local capacity = tonumber(ARGV[1])
+            local refill_rate = tonumber(ARGV[2])
+            local now = tonumber(ARGV[3])
+            local bucket_ttl = tonumber(ARGV[4])
+            
+            local state = redis.call('HMGET', KEYS[1], 'tokens', 'timestamp')
+            local tokens = tonumber(state[1])
+            local last_time = tonumber(state[2])
+            
+            if tokens == nil then
+                tokens = capacity
+                last_time = now
+            end
+            
+            local elapsed = math.max(0, (now - last_time) / 1000)
+            tokens = math.min(capacity, tokens + (elapsed * refill_rate))
+            
+            local allowed = 0
+            
+            if tokens >= 1 then
+                tokens = tokens - 1
+                allowed = 1
+            end
+            
+            redis.call('HSET', KEYS[1],
+                'tokens', tokens,
+                'timestamp', now)
+            
+            redis.call('EXPIRE', KEYS[1], bucket_ttl)
+            
+                local remaining = math.floor(tokens)
+                local retry_after = 0
+            
+                if allowed == 0 then
+                    retry_after = math.ceil((1 - tokens) / refill_rate)
+                end
+            
+                return {allowed, remaining, retry_after}
+            """;
 
-        local state = redis.call('HMGET', KEYS[1], 'tokens', 'timestamp')
-        local tokens = tonumber(state[1])
-        local last_time = tonumber(state[2])
-
-        if tokens == nil then
-            tokens = capacity
-            last_time = now
-        end
-
-        local elapsed = math.max(0, (now - last_time) / 1000)
-        tokens = math.min(capacity, tokens + (elapsed * refill_rate))
-
-        local allowed = 0
-
-        if tokens >= 1 then
-            tokens = tokens - 1
-            allowed = 1
-        end
-
-        redis.call('HSET', KEYS[1],
-            'tokens', tokens,
-            'timestamp', now)
-
-        redis.call('EXPIRE', KEYS[1], bucket_ttl)
-
-        return allowed
-        """;
-
-    private final RedisScript<Long> tokenBucketScript =
-            RedisScript.of(LUA_SCRIPT, Long.class);
+    private final RedisScript<List> tokenBucketScript =
+            RedisScript.of(LUA_SCRIPT, List.class);
 
     public RedisTokenBucketFilter(
             ReactiveStringRedisTemplate redisTemplate,
@@ -109,9 +116,25 @@ public class RedisTokenBucketFilter implements GlobalFilter {
                 String.valueOf(bucketTtl)
         ).next().flatMap(result -> {
 
-            if (result != null && result == 1L) {
+            long allowed = ((Number) result.get(0)).longValue();
+            long remaining = ((Number) result.get(1)).longValue();
+            long retryAfter = ((Number) result.get(2)).longValue();
+
+            exchange.getResponse().getHeaders()
+                    .set("X-RateLimit-Limit",
+                            String.valueOf(capacity));
+
+            exchange.getResponse().getHeaders()
+                    .set("X-RateLimit-Remaining",
+                            String.valueOf(remaining));
+
+            if (allowed == 1L) {
                 return chain.filter(exchange);
             }
+
+            exchange.getResponse().getHeaders()
+                    .set("Retry-After",
+                            String.valueOf(retryAfter));
 
             exchange.getResponse()
                     .setStatusCode(HttpStatus.TOO_MANY_REQUESTS);
