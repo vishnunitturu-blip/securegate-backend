@@ -1,7 +1,9 @@
+
 package com.securegate.securegate_backend;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.core.Ordered;
 import org.springframework.core.annotation.Order;
 import org.springframework.data.redis.core.ReactiveStringRedisTemplate;
@@ -12,7 +14,7 @@ import org.springframework.cloud.gateway.filter.GatewayFilterChain;
 import org.springframework.cloud.gateway.filter.GlobalFilter;
 import org.springframework.web.server.ServerWebExchange;
 import reactor.core.publisher.Mono;
-import org.springframework.beans.factory.annotation.Value;
+
 import java.util.List;
 
 @Component
@@ -22,95 +24,149 @@ public class RedisTokenBucketFilter implements GlobalFilter {
     private static final Logger logger =
             LoggerFactory.getLogger(RedisTokenBucketFilter.class);
 
-    private final int violationThreshold;
-    private final int monitoringWindow;
-
     private final ReactiveStringRedisTemplate redisTemplate;
 
     private final int capacity;
     private final double refillRate;
     private final int bucketTtl;
+    private final int violationThreshold;
+    private final int monitoringWindow;
+    private final int blockDuration;
 
     private static final String LUA_SCRIPT = """
-    local capacity = tonumber(ARGV[1])
-    local refill_rate = tonumber(ARGV[2])
-    local now = tonumber(ARGV[3])
-    local bucket_ttl = tonumber(ARGV[4])
-    local monitoring_window = tonumber(ARGV[5])
+            local capacity = tonumber(ARGV[1])
+            local refill_rate = tonumber(ARGV[2])
+            local now = tonumber(ARGV[3])
+            local bucket_ttl = tonumber(ARGV[4])
+            local monitoring_window = tonumber(ARGV[5])
+            local violation_threshold = tonumber(ARGV[6])
+            local block_duration = tonumber(ARGV[7])
 
-    local state = redis.call('HMGET', KEYS[1],
-        'tokens', 'timestamp')
+            -- Check existing block
+            local block_ttl = redis.call('PTTL', KEYS[3])
 
-    local tokens = tonumber(state[1])
-    local last_time = tonumber(state[2])
+            if block_ttl == -1 then
+                redis.call('EXPIRE', KEYS[3], block_duration)
+                block_ttl = block_duration * 1000
+            end
 
-    if tokens == nil then
-        tokens = capacity
-        last_time = now
-    end
+            if block_ttl >= 0 then
+                local retry = math.max(1,
+                    math.ceil(block_ttl / 1000))
 
-    local elapsed = math.max(0, (now - last_time) / 1000)
+                return {0, 0, retry, 0, 2}
+            end
 
-    tokens = math.min(capacity,
-        tokens + (elapsed * refill_rate))
+            -- Read Token Bucket state
+            local state = redis.call('HMGET', KEYS[1],
+                'tokens', 'timestamp')
 
-    local allowed = 0
+            local tokens = tonumber(state[1])
+            local last_time = tonumber(state[2])
 
-    if tokens >= 1 then
-        tokens = tokens - 1
-        allowed = 1
-    end
+            if tokens == nil then
+                tokens = capacity
+                last_time = now
+            end
 
-    redis.call('HSET', KEYS[1],
-        'tokens', tokens,
-        'timestamp', now)
+            -- Refill tokens
+            local elapsed = math.max(0,
+                (now - last_time) / 1000)
 
-    redis.call('EXPIRE', KEYS[1], bucket_ttl)
+            tokens = math.min(capacity,
+                tokens + (elapsed * refill_rate))
 
-    local remaining = math.floor(tokens)
-    local retry_after = 0
-    local violations = 0
+            local allowed = 0
 
-    if allowed == 0 then
-        retry_after = math.ceil((1 - tokens) / refill_rate)
+            if tokens >= 1 then
+                tokens = tokens - 1
+                allowed = 1
+            end
 
-        violations = redis.call('INCR', KEYS[2])
+            -- Save bucket state
+            redis.call('HSET', KEYS[1],
+                'tokens', tokens,
+                'timestamp', now)
 
-        if violations == 1 then
-            redis.call('EXPIRE', KEYS[2], monitoring_window)
-        end
-    end
+            redis.call('EXPIRE', KEYS[1], bucket_ttl)
 
-    return {allowed, remaining, retry_after, violations}
-    """;
+            local remaining = math.floor(tokens)
+            local retry_after = 0
+            local violations = 0
+
+            -- Monitor rejected requests
+            if allowed == 0 then
+
+                retry_after =
+                    math.ceil((1 - tokens) / refill_rate)
+
+                violations = redis.call('INCR', KEYS[2])
+
+                if violations == 1 then
+                    redis.call('EXPIRE', KEYS[2],
+                        monitoring_window)
+                end
+
+                -- Automatically block suspicious clients
+                if violations >= violation_threshold then
+
+                    redis.call('SET', KEYS[3], '1',
+                        'EX', block_duration)
+
+                    return {
+                        0, 0, block_duration, violations, 1
+                    }
+                end
+            end
+
+            return {
+                allowed, remaining, retry_after, violations, 0
+            }
+            """;
 
     private final RedisScript<List> tokenBucketScript =
             RedisScript.of(LUA_SCRIPT, List.class);
 
     public RedisTokenBucketFilter(
             ReactiveStringRedisTemplate redisTemplate,
+
             @Value("${securegate.rate-limit.capacity}")
             int capacity,
+
             @Value("${securegate.rate-limit.refill-rate}")
             double refillRate,
+
             @Value("${securegate.rate-limit.bucket-ttl}")
             int bucketTtl,
+
             @Value("${securegate.security.violation-threshold}")
             int violationThreshold,
+
             @Value("${securegate.security.monitoring-window}")
-            int monitoringWindow) {
+            int monitoringWindow,
+
+            @Value("${securegate.security.block-duration}")
+            int blockDuration) {
 
         if (capacity < 1
                 || !Double.isFinite(refillRate)
                 || refillRate <= 0
                 || bucketTtl < Math.ceil(capacity / refillRate)) {
+
             throw new IllegalArgumentException(
                     "Invalid rate-limiting configuration");
         }
 
         if (violationThreshold < 1 || monitoringWindow < 1) {
+
             throw new IllegalArgumentException(
                     "Invalid security configuration");
+        }
+
+        if (blockDuration < monitoringWindow) {
+
+            throw new IllegalArgumentException(
+                    "Block duration must be at least the monitoring window");
         }
 
         this.redisTemplate = redisTemplate;
@@ -119,6 +175,7 @@ public class RedisTokenBucketFilter implements GlobalFilter {
         this.bucketTtl = bucketTtl;
         this.violationThreshold = violationThreshold;
         this.monitoringWindow = monitoringWindow;
+        this.blockDuration = blockDuration;
     }
 
     @Override
@@ -134,33 +191,59 @@ public class RedisTokenBucketFilter implements GlobalFilter {
                 .getHostAddress()
                 : "unknown";
 
-        String redisKey = "securegate:rate-limit:" + clientIp;
-        String violationKey = "securegate:violations:" + clientIp;
+        String redisKey =
+                "securegate:rate-limit:" + clientIp;
+
+        String violationKey =
+                "securegate:violations:" + clientIp;
+
+        String blockKey =
+                "securegate:blocked:" + clientIp;
 
         long currentTime = System.currentTimeMillis();
 
         return redisTemplate.execute(
                 tokenBucketScript,
-                List.of(redisKey, violationKey),
+                List.of(redisKey, violationKey, blockKey),
                 String.valueOf(capacity),
                 String.valueOf(refillRate),
                 String.valueOf(currentTime),
                 String.valueOf(bucketTtl),
-                String.valueOf(monitoringWindow)
+                String.valueOf(monitoringWindow),
+                String.valueOf(violationThreshold),
+                String.valueOf(blockDuration)
+
         ).next().flatMap(result -> {
 
-            long allowed = ((Number) result.get(0)).longValue();
-            long remaining = ((Number) result.get(1)).longValue();
-            long retryAfter = ((Number) result.get(2)).longValue();
-            long violations = ((Number) result.get(3)).longValue();
+            long allowed =
+                    ((Number) result.get(0)).longValue();
 
-            if (allowed == 0L && violations == violationThreshold) {
+            long remaining =
+                    ((Number) result.get(1)).longValue();
+
+            long retryAfter =
+                    ((Number) result.get(2)).longValue();
+
+            long violations =
+                    ((Number) result.get(3)).longValue();
+
+            long blockStatus =
+                    ((Number) result.get(4)).longValue();
+
+            if (blockStatus == 1L) {
+
                 logger.warn(
-                        "SECURITY ALERT | Suspicious client detected | IP={} | Violations={} | Window={}s",
+                        "SECURITY ALERT | Client temporarily blocked | IP={} | Violations={} | Duration={}s",
                         clientIp,
                         violations,
-                        monitoringWindow
+                        blockDuration
                 );
+            }
+
+            if (blockStatus == 1L || blockStatus == 2L) {
+
+                exchange.getResponse().getHeaders()
+                        .set("X-SecureGate-Blocked", "true");
             }
 
             exchange.getResponse().getHeaders()
