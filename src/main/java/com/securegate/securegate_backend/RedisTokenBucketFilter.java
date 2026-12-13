@@ -44,6 +44,7 @@ public class RedisTokenBucketFilter implements GlobalFilter {
             local block_duration = tonumber(ARGV[7])
             local client_ip = ARGV[8]
             local max_events = tonumber(ARGV[9])
+            redis.call('HINCRBY', KEYS[5], 'total_requests', 1)
 
             -- Check existing block
             local block_ttl = redis.call('PTTL', KEYS[3])
@@ -57,6 +58,8 @@ public class RedisTokenBucketFilter implements GlobalFilter {
                 local retry = math.max(1,
                     math.ceil(block_ttl / 1000))
 
+                redis.call('HINCRBY', KEYS[5], 'blocked_requests', 1)
+            
                 return {0, 0, retry, 0, 2}
             end
 
@@ -130,12 +133,20 @@ public class RedisTokenBucketFilter implements GlobalFilter {
                         redis.call('LTRIM', KEYS[4],
                             0, max_events - 1)
 
+                    redis.call('HINCRBY', KEYS[5], 'blocked_requests', 1)
+            
                     return {
                         0, 0, block_duration, violations, 1
                     }
                 end
             end
 
+            if allowed == 1 then
+                redis.call('HINCRBY', KEYS[5], 'allowed_requests', 1)
+            else
+                redis.call('HINCRBY', KEYS[5], 'rate_limited_requests', 1)
+            end
+            
             return {
                 allowed, remaining, retry_after, violations, 0
             }
@@ -228,11 +239,13 @@ public class RedisTokenBucketFilter implements GlobalFilter {
 
         String eventKey = "securegate:security-events";
 
+        String metricsKey = "securegate:metrics";
+
         long currentTime = System.currentTimeMillis();
 
         return redisTemplate.execute(
                 tokenBucketScript,
-                List.of(redisKey, violationKey, blockKey, eventKey),
+                List.of(redisKey, violationKey, blockKey, eventKey, metricsKey),
                 String.valueOf(capacity),
                 String.valueOf(refillRate),
                 String.valueOf(currentTime),
