@@ -32,6 +32,7 @@ public class RedisTokenBucketFilter implements GlobalFilter {
     private final int violationThreshold;
     private final int monitoringWindow;
     private final int blockDuration;
+    private final int maxEvents;
 
     private static final String LUA_SCRIPT = """
             local capacity = tonumber(ARGV[1])
@@ -41,6 +42,8 @@ public class RedisTokenBucketFilter implements GlobalFilter {
             local monitoring_window = tonumber(ARGV[5])
             local violation_threshold = tonumber(ARGV[6])
             local block_duration = tonumber(ARGV[7])
+            local client_ip = ARGV[8]
+            local max_events = tonumber(ARGV[9])
 
             -- Check existing block
             local block_ttl = redis.call('PTTL', KEYS[3])
@@ -112,6 +115,20 @@ public class RedisTokenBucketFilter implements GlobalFilter {
 
                     redis.call('SET', KEYS[3], '1',
                         'EX', block_duration)
+                        local event = cjson.encode({
+                            eventType = 'CLIENT_BLOCKED',
+                            clientIp = client_ip,
+                            timestamp = now,
+                            violations = violations,
+                            blockDuration = block_duration,
+                            monitoringWindow = monitoring_window,
+                            severity = 'WARNING'
+                        })
+            
+                        redis.call('LPUSH', KEYS[4], event)
+            
+                        redis.call('LTRIM', KEYS[4],
+                            0, max_events - 1)
 
                     return {
                         0, 0, block_duration, violations, 1
@@ -146,7 +163,10 @@ public class RedisTokenBucketFilter implements GlobalFilter {
             int monitoringWindow,
 
             @Value("${securegate.security.block-duration}")
-            int blockDuration) {
+            int blockDuration,
+
+            @Value("${securegate.security.max-events}")
+            int maxEvents) {
 
         if (capacity < 1
                 || !Double.isFinite(refillRate)
@@ -169,12 +189,18 @@ public class RedisTokenBucketFilter implements GlobalFilter {
                     "Block duration must be at least the monitoring window");
         }
 
+        if (maxEvents < 1) {
+            throw new IllegalArgumentException(
+                    "Invalid security event limit");
+        }
+
         this.redisTemplate = redisTemplate;
         this.capacity = capacity;
         this.refillRate = refillRate;
         this.bucketTtl = bucketTtl;
         this.violationThreshold = violationThreshold;
         this.monitoringWindow = monitoringWindow;
+        this.maxEvents = maxEvents;
         this.blockDuration = blockDuration;
     }
 
@@ -200,18 +226,22 @@ public class RedisTokenBucketFilter implements GlobalFilter {
         String blockKey =
                 "securegate:blocked:" + clientIp;
 
+        String eventKey = "securegate:security-events";
+
         long currentTime = System.currentTimeMillis();
 
         return redisTemplate.execute(
                 tokenBucketScript,
-                List.of(redisKey, violationKey, blockKey),
+                List.of(redisKey, violationKey, blockKey, eventKey),
                 String.valueOf(capacity),
                 String.valueOf(refillRate),
                 String.valueOf(currentTime),
                 String.valueOf(bucketTtl),
                 String.valueOf(monitoringWindow),
                 String.valueOf(violationThreshold),
-                String.valueOf(blockDuration)
+                String.valueOf(blockDuration),
+                clientIp,
+                String.valueOf(maxEvents)
 
         ).next().flatMap(result -> {
 
