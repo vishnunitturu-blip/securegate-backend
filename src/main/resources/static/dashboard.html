@@ -1,0 +1,122 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>SecureGate | Security monitoring</title>
+<style>
+:root{color-scheme:dark;--bg:#0c1421;--panel:#142133;--line:#2b3b50;--text:#eef3fb;--muted:#a6b8ce;--blue:#78b8ff;--green:#55d6a0;--amber:#f3bd61;--red:#fb8790}*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--text);font:15px/1.55 system-ui,sans-serif}main{max-width:1180px;margin:auto;padding:32px 22px 48px}header,.toolbar,.section-head{display:flex;align-items:center;justify-content:space-between;gap:16px;flex-wrap:wrap}header{margin-bottom:26px}h1,h2,p{margin:0}h1{font-size:32px;letter-spacing:-1px}h2{font-size:18px}.eyebrow{color:var(--blue);font-size:12px;font-weight:700;letter-spacing:2px;text-transform:uppercase}.muted{color:var(--muted);font-size:13px}.panel,.metric{background:var(--panel);border:1px solid var(--line);border-radius:14px;padding:22px}.login{max-width:480px;margin:60px auto}.login p{margin:8px 0 20px}.login label{display:block;margin-bottom:7px}input,button{font:inherit;border-radius:8px;padding:10px 14px}input{width:100%;background:var(--bg);color:var(--text);border:1px solid var(--line);margin-bottom:14px}button{border:1px solid var(--line);background:#233852;color:var(--text);cursor:pointer}button.primary{background:#9bcaff;color:#10243d;border-color:transparent;font-weight:700}button:disabled{opacity:.55;cursor:wait}button:focus-visible,input:focus-visible{outline:2px solid var(--blue);outline-offset:3px}.toolbar{margin-bottom:18px}.actions{display:flex;gap:8px;flex-wrap:wrap}.cards{display:grid;grid-template-columns:repeat(4,1fr);gap:14px;margin:18px 0}.metric span{display:block;color:var(--muted)}.metric strong{display:block;font-size:36px;font-variant-numeric:tabular-nums;margin:7px 0}.green{color:var(--green)}.amber{color:var(--amber)}.red{color:var(--red)}.status{font-weight:600;color:var(--muted)}.status.good{color:var(--green)}.status.bad{color:var(--red)}.chart{margin-bottom:18px}.bar{height:25px;display:flex;overflow:hidden;background:#26384b;border-radius:7px;margin:18px 0}.segment{width:0;transition:width .25s}.segment.allowed{background:var(--green)}.segment.limited{background:var(--amber)}.segment.blocked{background:var(--red)}.legend{display:flex;gap:18px;flex-wrap:wrap}.legend span{font-size:13px}.table-wrap{overflow-x:auto;margin-top:14px}table{width:100%;border-collapse:collapse;white-space:nowrap}th,td{padding:12px 10px;border-bottom:1px solid var(--line);text-align:left}th{font-size:12px;color:var(--muted);font-weight:600}td{font-size:13px}footer{margin-top:20px;color:var(--muted);font-size:12px}[hidden]{display:none!important}@media(max-width:800px){.cards{grid-template-columns:repeat(2,1fr)}}@media(max-width:430px){main{padding:20px 12px}.metric,.panel{padding:14px}.metric strong{font-size:28px}.cards{gap:8px}}
+</style>
+</head>
+<body>
+<main>
+<header><div><div class="eyebrow">API gateway / security operations</div><h1>SecureGate</h1><p class="muted">Rate limiting, behaviour monitoring and automatic mitigation</p></div><span id="status" class="status" role="status" aria-live="polite">Signed out</span></header>
+<section id="loginPanel" class="panel login"><h2>Administrator access</h2><p class="muted">Enter the monitoring API key configured on your gateway.</p><form id="loginForm"><label for="keyInput">Monitoring API key</label><input id="keyInput" type="password" required autocomplete="off" spellcheck="false"><button id="loginButton" class="primary" type="submit">Connect dashboard</button></form><p id="loginError" class="red" role="alert"></p></section>
+<section id="dashboard" hidden>
+<div class="toolbar"><div><h2>Gateway overview</h2><p id="updated" class="muted">Not yet refreshed</p></div><div class="actions"><button id="refreshButton" type="button">Refresh now</button><button id="logoutButton" type="button">Log out</button></div></div>
+<div class="cards"><article class="metric"><span>Total evaluated</span><strong id="total">0</strong></article><article class="metric"><span>Allowed by gateway</span><strong id="allowed" class="green">0</strong></article><article class="metric"><span>Rate limited</span><strong id="limited" class="amber">0</strong></article><article class="metric"><span>Blocked requests</span><strong id="blocked" class="red">0</strong></article></div>
+<section class="panel chart"><h2>Request distribution</h2><p class="muted">Cumulative gateway decisions, not downstream HTTP success rates.</p><div class="bar" id="distribution" role="img" aria-label="No requests"><div id="allowedBar" class="segment allowed"></div><div id="limitedBar" class="segment limited"></div><div id="blockedBar" class="segment blocked"></div></div><div class="legend"><span id="allowedLabel" class="green">Allowed: 0%</span><span id="limitedLabel" class="amber">Rate limited: 0%</span><span id="blockedLabel" class="red">Blocked: 0%</span></div></section>
+<section class="panel"><div class="section-head"><div><h2>Security event history</h2><p class="muted">Latest 50 recorded events, newest first</p></div><span id="eventCount" class="muted">0 events shown</span></div><div class="table-wrap"><table><thead><tr><th>Event</th><th>Client IP</th><th>Time (local)</th><th>Violations</th><th>Window</th><th>Penalty</th><th>Severity</th></tr></thead><tbody id="events"></tbody></table></div></section>
+<footer>Refreshes every 5 seconds while connected. Counters begin when metrics collection was enabled; older events may predate the counters. Blocked requests are not a count of distinct blocked clients.</footer>
+</section>
+</main>
+<script>
+'use strict';
+const $ = id => document.getElementById(id);
+let apiKey = '', timer = null, active = null, generation = 0;
+function status(message, type = '') {
+  $('status').textContent = message;
+  $('status').className = 'status ' + type;
+}
+function render(metrics, events) {
+  const total = Number(metrics.total_requests);
+  const allowed = Number(metrics.allowed_requests);
+  const limited = Number(metrics.rate_limited_requests);
+  const blocked = Number(metrics.blocked_requests);
+  if (![total, allowed, limited, blocked].every(n => Number.isSafeInteger(n) && n >= 0) || !Array.isArray(events)) throw new Error('Unexpected monitoring data');
+  for (const [id, value] of Object.entries({total, allowed, limited, blocked})) $(id).textContent = value.toLocaleString();
+  for (const [id, value, label] of [['allowed', allowed, 'Allowed'], ['limited', limited, 'Rate limited'], ['blocked', blocked, 'Blocked']]) {
+    const percent = total ? value / total * 100 : 0;
+    $(id + 'Bar').style.width = Math.min(100, percent) + '%';
+    $(id + 'Label').textContent = label + ': ' + percent.toFixed(1) + '%';
+  }
+  $('distribution').setAttribute('aria-label', `Allowed ${allowed}, rate limited ${limited}, blocked ${blocked}`);
+  $('events').replaceChildren();
+  for (const event of events) {
+    const row = document.createElement('tr');
+    const date = new Date(Number(event.timestamp));
+    const values = [event.eventType, event.clientIp, Number.isFinite(date.getTime()) ? date.toLocaleString() : 'Unknown', event.violations, event.monitoringWindow + ' s', event.blockDuration + ' s', event.severity];
+    for (const value of values) {
+      const cell = document.createElement('td');
+      cell.textContent = String(value ?? '—');
+      row.appendChild(cell);
+    }
+    $('events').appendChild(row);
+  }
+  if (!events.length) {
+    const row = document.createElement('tr');
+    const cell = document.createElement('td');
+    cell.colSpan = 7; cell.textContent = 'No security events recorded.';
+    row.appendChild(cell); $('events').appendChild(row);
+  }
+  $('eventCount').textContent = `${events.length} events shown`;
+  $('updated').textContent = 'Last updated: ' + new Date().toLocaleTimeString() + (total === allowed + limited + blocked ? '' : ' • Counter mismatch');
+}
+async function getJson(path, signal) {
+  const response = await fetch(path, {headers: {'X-Admin-Key': apiKey}, cache: 'no-store', signal});
+  if (response.status === 403 || response.status === 401) throw new Error('AUTH');
+  if (!response.ok) throw new Error('HTTP ' + response.status);
+  return response.json();
+}
+function logout(message = '') {
+  generation++;
+  clearTimeout(timer); timer = null;
+  if (active) active.abort();
+  active = null; apiKey = '';
+  $('keyInput').value = '';
+  $('loginButton').disabled = false; $('refreshButton').disabled = false;
+  $('dashboard').hidden = true; $('loginPanel').hidden = false;
+  render({total_requests:0, allowed_requests:0, rate_limited_requests:0, blocked_requests:0}, []);
+  $('loginError').textContent = message;
+  status(message ? 'Access denied / unavailable' : 'Signed out', message ? 'bad' : '');
+}
+async function refresh() {
+  if (!apiKey || active) return;
+  clearTimeout(timer); timer = null;
+  const session = generation;
+  const controller = new AbortController(); active = controller;
+  const timeout = setTimeout(() => controller.abort(), 8000);
+  $('refreshButton').disabled = true;
+  try {
+    const [metrics, events] = await Promise.all([getJson('/monitoring/metrics', controller.signal), getJson('/monitoring/events', controller.signal)]);
+    if (session !== generation) return;
+    render(metrics, events);
+    $('loginError').textContent = '';
+    $('loginPanel').hidden = true; $('dashboard').hidden = false;
+    status('Connected', 'good');
+  } catch (error) {
+    if (session !== generation) return;
+    if (error.message === 'AUTH') logout('Incorrect monitoring API key.');
+    else if ($('dashboard').hidden) logout('Cannot reach the monitoring API. Check the gateway and Redis.');
+    else status('Connection lost — showing last available data', 'bad');
+  } finally {
+    clearTimeout(timeout); controller.abort();
+    if (session === generation) {
+      active = null; $('refreshButton').disabled = false; $('loginButton').disabled = false;
+      if (apiKey) timer = setTimeout(refresh, 5000);
+    }
+  }
+}
+$('loginForm').addEventListener('submit', event => {
+  event.preventDefault();
+  if (active) return;
+  apiKey = $('keyInput').value; $('keyInput').value = '';
+  if (!apiKey) return;
+  $('loginButton').disabled = true; $('loginError').textContent = '';
+  status('Connecting…'); refresh();
+});
+$('refreshButton').addEventListener('click', refresh);
+$('logoutButton').addEventListener('click', () => logout());
+</script>
+</body>
+</html>
