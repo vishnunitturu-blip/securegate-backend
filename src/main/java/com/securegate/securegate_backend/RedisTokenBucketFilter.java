@@ -33,6 +33,7 @@ public class RedisTokenBucketFilter implements GlobalFilter {
     private final int monitoringWindow;
     private final int blockDuration;
     private final int maxEvents;
+    private final String mode;
 
     private static final String LUA_SCRIPT = """
             local capacity = tonumber(ARGV[1])
@@ -44,10 +45,15 @@ public class RedisTokenBucketFilter implements GlobalFilter {
             local block_duration = tonumber(ARGV[7])
             local client_ip = ARGV[8]
             local max_events = tonumber(ARGV[9])
+            local security_enabled = ARGV[10] == 'true'
             redis.call('HINCRBY', KEYS[5], 'total_requests', 1)
 
             -- Check existing block
-            local block_ttl = redis.call('PTTL', KEYS[3])
+            local block_ttl = -2
+            
+            if security_enabled then
+                block_ttl = redis.call('PTTL', KEYS[3])
+            end
 
             if block_ttl == -1 then
                 redis.call('EXPIRE', KEYS[3], block_duration)
@@ -106,6 +112,14 @@ public class RedisTokenBucketFilter implements GlobalFilter {
                 retry_after =
                     math.ceil((1 - tokens) / refill_rate)
 
+                if not security_enabled then
+                    redis.call('HINCRBY', KEYS[5],
+                        'rate_limited_requests', 1)
+            
+                    return {
+                        0, remaining, retry_after, 0, 0
+                    }
+                end
                 violations = redis.call('INCR', KEYS[2])
 
                 if violations == 1 then
@@ -177,7 +191,16 @@ public class RedisTokenBucketFilter implements GlobalFilter {
             int blockDuration,
 
             @Value("${securegate.security.max-events}")
-            int maxEvents) {
+            int maxEvents,
+
+            @Value("${securegate.mode}")
+            String mode) {
+
+        if (!List.of("off", "token-bucket", "full")
+                .contains(mode)) {
+            throw new IllegalArgumentException(
+                    "Invalid SecureGate mode");
+        }
 
         if (capacity < 1
                 || !Double.isFinite(refillRate)
@@ -213,12 +236,16 @@ public class RedisTokenBucketFilter implements GlobalFilter {
         this.monitoringWindow = monitoringWindow;
         this.maxEvents = maxEvents;
         this.blockDuration = blockDuration;
+        this.mode=mode;
     }
 
     @Override
     public Mono<Void> filter(
             ServerWebExchange exchange,
             GatewayFilterChain chain) {
+        if ("off".equals(mode)) {
+            return chain.filter(exchange);
+        }
 
         String clientIp = exchange.getRequest()
                 .getRemoteAddress() != null
@@ -254,7 +281,8 @@ public class RedisTokenBucketFilter implements GlobalFilter {
                 String.valueOf(violationThreshold),
                 String.valueOf(blockDuration),
                 clientIp,
-                String.valueOf(maxEvents)
+                String.valueOf(maxEvents),
+                String.valueOf("full".equals(mode))
 
         ).next().flatMap(result -> {
 
